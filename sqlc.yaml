@@ -1,0 +1,11 @@
+version: "2"
+sql:
+  - engine: "sqlite"
+    queries: "internal/todo-api/repositories/queries"
+    schema: "internal/todo-api/repositories/migrations"
+    gen:
+      go:
+        package: "repositories"
+        out: "internal/todo-api/repositories"
+        emit_json_tags: true
+        emit_interface: true

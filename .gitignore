@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+*.log
+bin/
+dist/
+coverage.out
+/todo-api
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+.DS_Store
