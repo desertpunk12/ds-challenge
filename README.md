@@ -1,7 +1,8 @@
 # Todo API
 
 A compact, production-oriented REST API for managing todo items, written in Go. It ships as a single
-static binary with an embedded SQLite database, type-safe generated data access, versioned schema
+static binary — or a ~38 MB Docker image — with an embedded SQLite database, type-safe generated
+data access, versioned schema
 migrations, structured logging, health probes and graceful shutdown — and it is designed to be safe
 to run as **several independent processes sharing one database file**. 
 
@@ -17,6 +18,8 @@ to run as **several independent processes sharing one database file**.
 - Input validation, strict content negotiation and a hard storage cap (10 000 items).
 - Zero runtime dependencies besides the binary: SQLite is compiled in (pure Go, no CGO) and the
   schema migrations are embedded.
+- Ships as a small multi-stage Docker image (Alpine runtime, non-root, static binary) that keeps
+  the database on a `/data` volume — see [Running with Docker](#running-with-docker).
 - Operationally friendly: liveness/readiness probes, request-correlated JSON logs, graceful
   shutdown, retryable responses under database contention.
 
@@ -33,6 +36,7 @@ to run as **several independent processes sharing one database file**.
 | IDs                | `google/uuid` (UUID v4)                                      |
 | Configuration      | environment variables via `joho/godotenv`                    |
 | Testing            | `stretchr/testify`, `net/http/httptest`, real child processes |
+| Container image     | multi-stage `Dockerfile` → `alpine:3.24`, non-root, ~38 MB            |
 
 ### Request flow
 
@@ -71,14 +75,17 @@ internal/todo-api/
   routes/                 route table
   integration/            multi-process integration test
 scripts/test-api.sh       curl smoke test
-Makefile                  developer tasks
+Makefile                  developer tasks (run, test, sqlc, docker-build, docker-run)
+Dockerfile                multi-stage image: golang (compile) → alpine (runtime), non-root, /data volume
+.dockerignore             keeps secrets, local databases and docs out of the build context
 sqlc.yaml                 sqlc configuration
 ```
 
 ### Getting started
 
 **Prerequisites.** Go 1.27+ (the toolchain `go1.27.5` is pinned in `go.mod` and downloaded
-automatically) and `curl` for the smoke test. No C compiler is required.
+automatically) and `curl` for the smoke test; Docker is optional and only needed for the container
+image ([Running with Docker](#running-with-docker)). No C compiler is required.
 
 **Configure.**
 
@@ -103,6 +110,61 @@ make test-api    # curl walkthrough: health → list → create → update → l
 BASE_URL=http://localhost:9000 make test-api   # against a different address
 ```
 
+### Running with Docker
+
+A multi-stage `Dockerfile` builds the image: the first stage compiles a static, CGO-free binary in
+`golang:1.27.5-bookworm`; the second copies only that binary into `alpine:3.24`, creates a non-root
+user (`10001:10001`), prepares `/data` for the database, sets `DATABASE_URL=/data/todos.db`, exposes
+port `8080` and starts the binary with an exec-form `ENTRYPOINT` so `SIGTERM` reaches Go directly.
+The result is a ~38 MB image. (`# syntax=docker/dockerfile:1` at the top selects BuildKit's current
+Dockerfile frontend.)
+
+**Build.**
+
+```bash
+make docker-build          # docker build -t todo-api:latest .
+```
+
+`go.mod`/`go.sum` are copied and `go mod download` runs *before* the source is copied, so dependency
+downloads stay cached across source-only changes. `.dockerignore` keeps `.env` files, local `*.db`
+files, `scripts/`, `k8s/` and this README out of the build context — secrets and local data never
+reach the image, and editing documentation does not invalidate the build cache.
+
+**Run.**
+
+```bash
+make docker-run            # docker run --rm -p 8080:8080 -v todo-api-data:/data todo-api:latest
+```
+
+`--rm` removes the container on stop; the data stays in the `todo-api-data` volume. `make test-api`
+works unchanged against the container because it publishes port 8080.
+
+The explicit form, with a health check and a long enough stop window:
+
+```bash
+docker run -d --name todo-api \
+  -p 8080:8080 \
+  -v todo-api-data:/data \
+  --health-cmd='wget -qO- http://127.0.0.1:8080/health/ready || exit 1' \
+  --health-interval=30s --health-timeout=3s --health-retries=3 --health-start-period=5s \
+  --stop-timeout=25 \
+  todo-api:latest
+
+docker logs -f todo-api               # JSON lines on stdout
+docker exec todo-api ls -la /data     # todos.db, todos.db-wal, todos.db-shm, todos.migrate.lock.db
+```
+
+**Things to know.**
+
+| Topic | Notes |
+| ----- | ----- |
+| State lives in `/data` | Mount a volume at `/data` (a directory), never a single file at `/data/todos.db`: SQLite creates `todos.db-wal`, `todos.db-shm` and `todos.migrate.lock.db` next to the database. Named volumes inherit the image's ownership and work out of the box. |
+| Configuration | The image contains no `.env` file; every setting comes from the environment (`-e LOG_LEVEL=debug`, `--env-file prod.env`). The only value baked in is `DATABASE_URL=/data/todos.db`. For production set `IS_PROD=true` and an explicit `ALLOWED_ORIGINS`. |
+| Health | The `Dockerfile` declares no `HEALTHCHECK`; add one with `--health-cmd` as above. Alpine ships BusyBox `wget` (no `curl`), and `/health/ready` verifies the database and migrations, not just the process. |
+| Stopping | `docker stop` sends `SIGTERM` and waits 10 s by default — less than `SHUTDOWN_TIMEOUT` (20 s). Pass `--stop-timeout=25` or `docker stop -t 25` so in-flight requests can drain (decision 15). |
+| Bind mounts | The process runs as uid/gid `10001`. On a native Linux host a bind-mounted directory must be writable by that user (`sudo chown 10001:10001 ./data`); Docker Desktop on macOS/Windows maps permissions transparently. |
+| Several replicas | Two containers sharing one volume on the same host is the Docker form of the multi-process design: `docker run -d --name todo-api-b -p 8081:8080 -v todo-api-data:/data todo-api:latest`. Startup migrations, the storage cap and concurrent writes are coordinated through SQLite locks and the migration lock file in `/data`. Use local volumes only — SQLite locking is unreliable on network file systems. |
+
 ### Make targets
 
 | Target                 | Purpose                                                                    |
@@ -114,6 +176,8 @@ BASE_URL=http://localhost:9000 make test-api   # against a different address
 | `make test-api`        | Run the curl smoke test against a running server                           |
 | `make fmt` / `make vet`/ `make tidy` | Formatting, static checks, module cleanup                     |
 | `make sqlc`            | Regenerate `repositories/*.sql.go`, `models.go`, `querier.go` after editing `queries/*.sql` or `migrations/*.sql` |
+| `make docker-build`    | Build the container image as `todo-api:latest`                                      |
+| `make docker-run`      | Run the container on port 8080 with the `todo-api-data` volume (removed on stop)   |
 
 ### Configuration
 
@@ -125,7 +189,7 @@ All settings are environment variables (see `cmd/todo-api/.env.example`).
 | `LOG_LEVEL`           | `info`     | zerolog verbosity: `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic`. Unparseable values fall back to `info`. |
 | `IS_PROD`             | `false`    | Production guard; only the exact string `true` enables it. Rejects wildcard `ALLOWED_ORIGINS` at startup and disables the dev-only `Cache-Control: no-store` header. |
 | `ALLOWED_ORIGINS`     | *(empty)*  | Comma-separated browser origins allowed by CORS. Empty disables CORS entirely. Wildcards (`*`, `https://*.example.com`) are rejected when `IS_PROD=true`. |
-| `DATABASE_URL`        | `todos.db` | SQLite location: plain path, `file:` URI, or `:memory:`. Extra query parameters pass through to the driver, except those the application manages itself (see [design decision 3](#3-pragmas-are-set-on-the-dsn-sanitized-and-verified-on-every-pooled-connection)). |
+| `DATABASE_URL`        | `todos.db` | SQLite location: plain path, `file:` URI, or `:memory:`; the Docker image sets `/data/todos.db`. Extra query parameters pass through to the driver, except those the application manages itself (see [design decision 3](#3-pragmas-are-set-on-the-dsn-sanitized-and-verified-on-every-pooled-connection)). |
 | `DB_JOURNAL_MODE`     | `WAL`      | SQLite journal mode. File databases must use `WAL` (other values fail startup); in-memory databases fall back to `MEMORY`. |
 | `DB_BUSY_TIMEOUT_MS`  | `5000`     | How long SQLite waits for a lock before returning `SQLITE_BUSY` (surfaced as `503`).              |
 | `DB_SYNCHRONOUS`      | `FULL`     | Durability vs. write throughput: `OFF`, `NORMAL`, `FULL`, `EXTRA`.                              |
@@ -540,7 +604,7 @@ a dangerous typo into a startup error.
 
 - `recover` first: a panic anywhere downstream becomes a `500` with the stack trace in the log
   instead of a crashed connection handler.
-- `requestid` before the logger: the log line carries `request_id`, so every line can be correlated
+- `requestid` before the logger: the log line carries `requestId`, so every line can be correlated
   with a client-reported ID.
 - The logger before `helmet`/`compress`/`CORS`: it records the final status of the whole downstream
   chain, including `OPTIONS` preflights answered by the CORS middleware that never reach the routes.
@@ -549,8 +613,8 @@ a dangerous typo into a startup error.
 ### 14. Structured logging with request correlation
 
 **Decision.** One zerolog logger writes JSON to stdout with timestamps; `LOG_LEVEL` sets the global
-level. Each request logs `method`, `url`, `status`, `latency`, `error`, `request_id` and an `ips`
-array (`c.IPs()`, `c.IP()`, `CF-Connecting-IP`). Mutations log the record `id` at `info`; unexpected
+level. Each request logs `method`, `url`, `status`, `latency`, `requestId`, `error` (only when a
+handler returned one) and an `ips` array (`c.IPs()`, `c.IP()`, `CF-Connecting-IP`). Mutations log the record `id` at `info`; unexpected
 database failures log at `error`; busy-lock `503`s are not logged as errors; panics log the stack.
 
 **Why.** JSON on stdout is what container log collectors expect; request IDs tie client reports to
@@ -603,6 +667,38 @@ servers against one file with 70 concurrent operations and asserts identical res
 `PRAGMA integrity_check = ok` and WAL retained — it is the executable form of the project's central
 design claim.
 
+### 19. The container image is multi-stage, static and non-root, with all state on a volume
+
+**Decision.** The `Dockerfile` builds in two stages: `golang:1.27.5-bookworm` runs
+`CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"`, and `alpine:3.24` receives only the resulting
+binary. The runtime stage creates a system user and group (`10001`), prepares `/data` owned by that
+user, sets `DATABASE_URL=/data/todos.db`, documents `EXPOSE 8080` and uses an exec-form
+`ENTRYPOINT`. `.dockerignore` excludes `.env*`, `*.db*`, `scripts/`, `k8s/`, `README.md`, the
+`Dockerfile` itself and `.git`.
+
+**Why.**
+
+- CGO is what would tie the binary to a specific C library; the pure-Go SQLite driver (decision 1)
+  makes a fully static binary possible, so the runtime image needs nothing but Alpine — about 38 MB,
+  with no compiler, module cache or source code. `-trimpath` and `-ldflags="-s -w"` remove
+  build-host paths and debug symbols.
+- Running as `10001:10001` instead of root limits what a compromised process can reach, and
+  `chown`ing `/data` keeps the database writable without loosening permissions anywhere else.
+- The exec-array `ENTRYPOINT` (no shell wrapper) means the Go process is PID 1 and receives the
+  `SIGTERM` from `docker stop` directly, which triggers the graceful shutdown of decision 15; a
+  shell wrapper would swallow it. Docker's default 10 s stop timeout is shorter than
+  `SHUTDOWN_TIMEOUT`, so the run examples pass `--stop-timeout=25`.
+- Keeping all state under `/data` lets one volume carry the database, its WAL/SHM files and the
+  migration lock together — the lock database is derived from the database path, so replicas that
+  share the volume also share the lock (decisions 2 and 10).
+- `.dockerignore` is both a security and a cache measure: `.env` files and local databases can never
+  be baked into an image, and excluding `README.md`, `scripts/` and the `Dockerfile` means editing
+  documentation does not invalidate the `COPY . .` layer. Copying `go.mod`/`go.sum` and running
+  `go mod download` before `COPY . .` keeps the dependency layer cached across source-only changes.
+- No `HEALTHCHECK` is baked in; the probe command, interval and start period are left to the runtime
+  (`docker run --health-cmd`, Compose, Kubernetes), and the endpoints it should call already exist
+  (decision 11).
+
 ### Trade-offs and limitations
 
 - `PUT` has partial-update semantics (decision 6).
@@ -614,3 +710,9 @@ design claim.
 - `IS_PROD` recognizes only the literal `true`, whereas other booleans accept any `strconv.ParseBool` spelling.
 - SQLite's single-writer model means write throughput does not scale with replicas; WAL and the busy
   timeout make it *safe*, not *fast*, to run many writers.
+- `docker stop` waits 10 s by default, less than `SHUTDOWN_TIMEOUT` (20 s); pass `--stop-timeout`
+  or `-t` so in-flight requests can drain.
+- The image declares no `HEALTHCHECK` and the repository ships no Compose manifest; health settings
+  are supplied at run time.
+- The build stage pins `golang:1.27.5-bookworm` with no build argument, so a toolchain bump means
+  editing both `go.mod` and the `Dockerfile`.

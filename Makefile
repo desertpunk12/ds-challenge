@@ -1,4 +1,4 @@
-.PHONY: be test fmt vet build tidy sqlc test-api
+.PHONY: be test fmt vet build tidy sqlc test-api docker-build docker-run
 
 be:
 	go run ./cmd/todo-api/main.go
@@ -26,3 +26,9 @@ sqlc:
 
 test-api:
 	./scripts/test-api.sh
+
+docker-build:
+	docker build -t todo-api:latest .
+
+docker-run:
+	docker run --rm -p 8080:8080 -v todo-api-data:/data todo-api:latest
